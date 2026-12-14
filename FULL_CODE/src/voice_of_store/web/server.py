@@ -10,6 +10,7 @@ from pathlib import Path
 
 from flask import Flask, Response, abort, jsonify, request, send_file
 
+from ..agents import AgentOrchestrator
 from ..assistant import MAX_QUESTION_CHARS, Assistant
 from ..brief import render_html
 from ..db import get_db
@@ -17,9 +18,12 @@ from ..gemini import GeminiAssistant, GeminiError, synthesize_executive_summary
 from ..issues_db import IssuesDB
 from ..issues_seeder import seed_issues_from_engine
 from ..issues_service import IssuesService
-from ..notifications import AlertDelivery, AlertDeliveryError
+from ..notifications import AlertDelivery, AlertDeliveryError, dispatch_manager_packet
+from ..rag import HybridRAGIndex
 from ..routing import ESCALATION_RULE
 from ..text import csv_safe
+from .agent_routes import register_agent_routes
+from .ingest_routes import register_ingest_routes
 from .issues_routes import register_ho_routes
 from .security import SecurityConfig, install
 from .state import AppState
@@ -204,15 +208,28 @@ def _validate_assistant_input(body: object, max_chars: int) -> tuple[str, str]:
     return message, mode
 
 
-def _post_routes(app: Flask, state: AppState, ok: Allowed, cfg: SecurityConfig, gemini: GeminiAssistant) -> None:
+def _post_routes(
+    app: Flask,
+    state: AppState,
+    ok: Allowed,
+    cfg: SecurityConfig,
+    gemini: GeminiAssistant,
+    rag: HybridRAGIndex | None = None,
+) -> None:
     """The two JSON POST endpoints: exact field sets, bounded lengths, allow-listed channel."""
-    assistant = Assistant(state)
+    assistant = Assistant(state, rag=rag)
 
     @app.post("/api/assistant")
     def post_assistant() -> Response | tuple[Response, int]:
         """Answer one question of at most 300 characters."""
         message, mode = _validate_assistant_input(request.get_json(silent=True), MAX_QUESTION_CHARS)
-        result = assistant.ask(message)
+        scope = {
+            "role": request.headers.get("X-User-Role") or "head_office_admin",
+            "store_id": request.headers.get("X-User-Store") or "",
+            "region": request.headers.get("X-User-Region") or "",
+            "dept": request.headers.get("X-User-Dept") or "",
+        }
+        result = assistant.ask(message, scope=scope)
         if mode == "gemini":
             custom_key = request.headers.get("X-Gemini-API-Key", "").strip().strip("'\"")
             active_gemini = GeminiAssistant(api_key=custom_key) if custom_key else gemini
@@ -276,109 +293,6 @@ def _alert_routes(app: Flask, state: AppState, ok: Allowed, cfg: SecurityConfig,
         return jsonify(sent)
 
 
-def _format_ingested_records(validated_records: list) -> list[dict]:
-    """Convert validated record objects to serialized dictionaries."""
-    return [
-        {
-            "feedback_id": r.feedback_id,
-            "channel": r.channel,
-            "created_at": r.created_at,
-            "store_id": r.store_id,
-            "store_name": r.store_name,
-            "region": r.region,
-            "text": r.text,
-            "source_reference": r.source_reference,
-            "status": r.status,
-            "notes": r.notes,
-        }
-        for r in validated_records
-    ]
-
-
-def _register_upload_route(app: Flask, state: AppState) -> None:
-    """Document upload and LLM structuring endpoint."""
-    from .ingestion import IngestionValidator, LLMStructurer, parse_file
-
-    structurer = LLMStructurer()
-
-    @app.post("/api/ingest/upload")
-    def ingest_upload() -> Response | tuple[Response, int]:
-        if "file" not in request.files:
-            return jsonify(error="No file provided"), 400
-        f = request.files["file"]
-        if not f.filename:
-            return jsonify(error="Empty file name"), 400
-        raw_bytes = f.read(10 * 1024 * 1024 + 1)
-        if len(raw_bytes) > 10 * 1024 * 1024:
-            return jsonify(error="File exceeds maximum 10MB limit"), 413
-        default_date = request.form.get("default_date") or None
-        custom_key = request.headers.get("X-Gemini-API-Key", "").strip().strip("'\"")
-        active_structurer = LLMStructurer(api_key=custom_key) if custom_key else structurer
-        try:
-            chunks = parse_file(f.filename, raw_bytes)
-            if not chunks:
-                return jsonify(error="No readable text found in document"), 400
-            store_names_hint = list(state.store_name.values())
-            raw_records = []
-            for ch in chunks[:15]:
-                raw_records.extend(
-                    active_structurer.structure_chunk(ch, store_names_hint=store_names_hint, default_date=default_date)
-                )
-            validator = IngestionValidator(state.data.stores, state.resolver)
-            validated_records, stats = validator.validate_candidate_records(raw_records)
-            return jsonify(records=_format_ingested_records(validated_records), stats=stats, filename=f.filename)
-        except Exception as e:
-            return jsonify(error=str(e)), 500
-
-
-def _register_dataset_routes(app: Flask, state: AppState) -> None:
-    """Dataset swapping, reset, status, and export endpoints."""
-    from .ingestion import IngestionValidator
-
-    @app.get("/api/ingest/status")
-    def ingest_status() -> Response:
-        return jsonify(state.dataset_info())
-
-    @app.post("/api/ingest/analyze")
-    def ingest_analyze() -> Response | tuple[Response, int]:
-        body = request.get_json(silent=True)
-        if not isinstance(body, dict) or "records" not in body:
-            abort(400)
-        records = body["records"]
-        name = body.get("name") or "Custom Upload"
-        if not isinstance(records, list) or not records:
-            return jsonify(error="No records provided to analyze"), 400
-        try:
-            df = IngestionValidator.to_feedback_dataframe(records)
-            if df.empty:
-                return jsonify(error="Records contain no valid data"), 400
-            info = state.load_custom_dataset(df, name=name)
-            return jsonify(status="ok", dataset=info)
-        except Exception as e:
-            return jsonify(error=str(e)), 500
-
-    @app.route("/api/ingest/reset", methods=["GET", "POST"])
-    def ingest_reset() -> Response:
-        return jsonify(status="ok", dataset=state.reset_to_default())
-
-    @app.post("/api/ingest/export")
-    def ingest_export() -> Response:
-        body = request.get_json(silent=True)
-        records = body.get("records", []) if isinstance(body, dict) else []
-        if not records:
-            abort(400)
-        df = IngestionValidator.to_feedback_dataframe(records)
-        resp = Response(df.to_csv(index=False), mimetype="text/csv")
-        resp.headers["Content-Disposition"] = 'attachment; filename="converted_feedback.csv"'
-        return resp
-
-
-def _ingest_routes(app: Flask, state: AppState, cfg: SecurityConfig) -> None:
-    """Unstructured file ingestion, LLM structuring, preview, and dataset hot-swapping."""
-    _register_upload_route(app, state)
-    _register_dataset_routes(app, state)
-
-
 def _register_api(app: Flask, state: AppState, cfg: SecurityConfig) -> None:
     """Build the allow-lists from the loaded data and register every API and page route."""
     meta = state.meta()
@@ -400,13 +314,7 @@ def _register_api(app: Flask, state: AppState, cfg: SecurityConfig) -> None:
         regions=frozenset(state.regions),
         weeks=frozenset(state.weeks),
     )
-    _core_routes(app, state, meta)
-    _view_routes(app, state, ok)
-    _post_routes(app, state, ok, cfg, gemini)
-    _alert_routes(app, state, ok, cfg, delivery)
-    _ingest_routes(app, state, cfg)
 
-    # Initialize and register Head Office Issue Tracking system
     data_dir = getattr(state, "_data_dir", None)
     sub_dir = getattr(state, "_submission_dir", None)
     db_path = (Path(data_dir) / "voice_of_store.db") if data_dir else None
@@ -414,7 +322,17 @@ def _register_api(app: Flask, state: AppState, cfg: SecurityConfig) -> None:
     if data_dir and sub_dir and Path(data_dir).is_dir() and Path(sub_dir).is_dir():
         seed_issues_from_engine(issues_db, Path(data_dir), Path(sub_dir))
     issues_service = IssuesService(issues_db)
+
+    rag = HybridRAGIndex(state, issues_db)
+    orchestrator = AgentOrchestrator(state, issues_db=issues_db, rag=rag, dispatcher=dispatch_manager_packet)
+
+    _core_routes(app, state, meta)
+    _view_routes(app, state, ok)
+    _post_routes(app, state, ok, cfg, gemini, rag=rag)
+    _alert_routes(app, state, ok, cfg, delivery)
+    register_ingest_routes(app, state, on_dataset_change=lambda: rag.rebuild(state, issues_db))
     register_ho_routes(app, issues_service)
+    register_agent_routes(app, orchestrator, rag)
 
 
 def create_app(state: AppState, cfg: SecurityConfig | None = None) -> Flask:

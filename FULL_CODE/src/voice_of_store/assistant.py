@@ -9,8 +9,9 @@ plus example questions, never a guess.
 from __future__ import annotations
 
 import re
-from typing import Protocol
+from typing import Any, Protocol
 
+from .rag import rag_enrich, rag_fallback
 from .routing import ESCALATION_RULE, SAFETY_TYPES, action_window
 from .text import clean_input
 
@@ -65,8 +66,9 @@ def _reply(intent: str, text: str, items: list[dict] | None = None, week: str | 
 class Assistant:
     """Rule-based store assistant: intent rules over the same data the dashboard shows, no model and no network."""
 
-    def __init__(self, ctx: Context):
+    def __init__(self, ctx: Context, rag: Any = None):
         self.ctx = ctx
+        self.rag = rag
 
     # ---- understanding the question ---------------------------------------------------------------------------------
     def _week(self, q: str) -> str:
@@ -114,8 +116,8 @@ class Assistant:
         fb_match = re.search(r"\b(FB-[A-Z0-9]{6,12})\b", message, re.I)
         return self._feedback_lookup(fb_match.group(1).upper()) if fb_match else None
 
-    def ask(self, message: str) -> dict:
-        """Answer one question; always returns intent, reply, items, week, source and suggestions, never raises on odd input."""
+    def ask(self, message: str, scope: dict[str, Any] | None = None) -> dict:
+        """Answer one question with rule routing plus tenant-scoped Hybrid RAG retrieval."""
         q = clean_input(message, MAX_QUESTION_CHARS).lower()
         if not q:
             return self._help()
@@ -143,13 +145,16 @@ class Assistant:
         )
         for pattern, handler in rules:
             if re.search(pattern, q):
-                return handler()
+                return rag_enrich(self.rag, handler(), q, scope)
         if stores:
-            return self._store(stores[0], week)
+            return rag_enrich(self.rag, self._store(stores[0], week), q, scope)
         if issue and not region:
-            return self._issue_overview(issue, week, region)
+            return rag_enrich(self.rag, self._issue_overview(issue, week, region), q, scope)
         if region or re.search(r"\b(top|brief|issues?|problems?|summary|overview|worst)\b", q):
-            return self._brief(week, region)
+            return rag_enrich(self.rag, self._brief(week, region), q, scope)
+        rag_hit = rag_fallback(self.rag, q, scope)
+        if rag_hit is not None:
+            return rag_hit
         return _reply(
             "unknown",
             "I can't tell what you are asking from that. I answer from the weekly briefs: try asking about a store "

@@ -1356,7 +1356,14 @@ async function ask(message) {
         $("assistant-mode").value = "local";
       }
     }
-    const headers = { "Content-Type": "application/json" };
+    const ctx = getHoUserContext();
+    const headers = {
+      "Content-Type": "application/json",
+      "X-User-Role": ctx.role,
+      "X-User-Dept": ctx.dept || "",
+      "X-User-Region": ctx.region || "",
+      "X-User-Store": ctx.storeId || ""
+    };
     if (customKey) {
       headers["X-Gemini-API-Key"] = customKey;
     }
@@ -1391,7 +1398,22 @@ async function ask(message) {
     } else if (r.source) {
       box.append(
         el("div", { class: "chat-source-tag" },
-          "Grounded Source: " + r.source + (r.week ? " \u00b7 Week of " + r.week : "")
+          "Grounded Source: " + r.source + (r.week ? " | Week of " + r.week : "")
+        )
+      );
+    }
+    if (r.docs_indexed && $("rag-status-bar")) {
+      $("rag-status-bar").textContent = "Hybrid RAG Active (" + r.docs_indexed + " indexed docs) | Tenant-Scoped Business Remark Protection";
+    }
+    if (r.citations && r.citations.length > 0) {
+      box.append(
+        el(
+          "div",
+          { class: "rag-citations-box" },
+          el("b", {}, "RAG Grounded Citations (" + r.citations.length + "):"),
+          ...r.citations.slice(0, 3).map((c) =>
+            el("div", { class: "rag-citation-item" }, "[" + c.source_type + " | score " + c.score + "] " + c.title)
+          )
         )
       );
     }
@@ -1527,7 +1549,7 @@ function selectTab(btn) {
   });
 
   const viewName = btn.dataset.view;
-  const allViews = ["overview", "brief", "emerging", "stores", "queue", "ho", "ask", "try", "precision", "ingest"];
+  const allViews = ["overview", "brief", "emerging", "stores", "queue", "ho", "agents", "ask", "try", "precision", "ingest"];
   allViews.forEach((v) => {
     const section = $("view-" + v);
     if (section) section.hidden = v !== viewName;
@@ -1548,8 +1570,10 @@ function selectTab(btn) {
   else if (viewName === "stores") showStore().catch(showErr);
   else if (viewName === "queue") showQueue().catch(showErr);
   else if (viewName === "ho") showHeadOffice().catch(showErr);
+  else if (viewName === "agents") showAgents().catch(showErr);
   else if (viewName === "precision") showPrecision().catch(showErr);
   else if (viewName === "ask") {
+    refreshRagStats().catch(showErr);
     const q = $("question");
     if (q) q.focus();
   }
@@ -3177,6 +3201,357 @@ async function renderHoStoreResolutionMatrix(container) {
   elements.push(renderStoreProblemsTable(issues, "Store-by-Store Problem Resolution & Verification Matrix"));
 
   container.replaceChildren(...elements);
+}
+
+
+
+// ============================================================================
+// MULTI-AGENT SAAS AUTOMATION, VAULT & RAG CONTROLLER
+// ============================================================================
+
+let AGENTS_INITIALIZED = false;
+let AGENTS_SCHEDULER_ACTIVE = false;
+
+function agentHeaders(extra = {}) {
+  const ctx = getHoUserContext();
+  const gKey = sessionStorage.getItem("gemini_api_key") || localStorage.getItem("gemini_api_key") || "";
+  const hook = sessionStorage.getItem("r5_webhook_url") || "";
+  const hdrs = {
+    "Content-Type": "application/json",
+    "X-User-Role": ctx.role,
+    "X-User-Dept": ctx.dept || "",
+    "X-User-Region": ctx.region || "",
+    "X-User-Store": ctx.storeId || ""
+  };
+  if (gKey) hdrs["X-Gemini-API-Key"] = gKey;
+  if (hook) hdrs["X-Webhook-URL"] = hook;
+  return Object.assign(hdrs, extra);
+}
+
+async function refreshRagStats() {
+  const bar = $("rag-status-bar");
+  if (!bar) return;
+  try {
+    const stats = await api("/api/rag/stats");
+    bar.textContent = "Hybrid RAG Active (" + (stats.total_docs || 0) + " indexed docs) | Tenant-Scoped Business Remark Protection";
+  } catch (e) {
+    /* keep existing bar text */
+  }
+}
+
+function populateAgentSelectors() {
+  if (!META) return;
+  const regSel = $("ag-region");
+  if (regSel && regSel.options.length <= 1) {
+    (META.regions || []).forEach((r) => regSel.appendChild(el("option", { value: r }, r)));
+  }
+  const stSel = $("ag-store");
+  if (stSel && stSel.options.length <= 1) {
+    (META.stores || []).forEach((s) => stSel.appendChild(el("option", { value: s.id }, s.name + " (" + s.region + ")")));
+  }
+  const wkSel = $("ag-week");
+  if (wkSel && wkSel.options.length === 0) {
+    (META.weeks || []).slice().reverse().forEach((w) => wkSel.appendChild(el("option", { value: w }, w)));
+  }
+  const mgrStoreSel = $("ag-mgr-store");
+  if (mgrStoreSel && mgrStoreSel.options.length === 0) {
+    (META.stores || []).forEach((s) => mgrStoreSel.appendChild(el("option", { value: s.id }, s.name + " (" + s.region + ")")));
+  }
+}
+
+function renderVaultSection(keys, creds) {
+  const grid = $("agents-vault-grid");
+  const pill = $("vault-readiness-pill");
+  if (pill) {
+    const ready = creds && creds.gemini_configured && creds.dispatch_ready;
+    pill.textContent = ready ? "All Cloud Integrations Active" : "Session Keys Promptable";
+    pill.className = "badge " + (ready ? "badge-verified" : "badge-high");
+  }
+  if (!grid) return;
+  grid.replaceChildren(
+    ...(keys || []).map((k) =>
+      el(
+        "div",
+        { class: "vault-key-card" },
+        el(
+          "div",
+          { class: "vault-key-head" },
+          el("span", {}, k.label),
+          el("span", { class: "badge " + (k.configured ? "badge-verified" : "badge-high") }, k.configured ? "Active" : "Prompt Needed")
+        ),
+        el("div", { class: "vault-key-desc" }, k.required_for),
+        el("div", { class: "sub-meta" }, "Config: " + k.env_var + " (" + k.header_supported + ")")
+      )
+    )
+  );
+}
+
+function renderAgentStages(traces) {
+  const grid = $("agents-stage-grid");
+  if (!grid) return;
+  const defaultStages = [
+    { agent: "Agent 1: Intake & Structuring", status: "idle", duration_ms: 0, summary: "Gathers all store remarks across channels, formats, and sectors with PII scrubbing." },
+    { agent: "Agent 2: Risk & Solution Predictor", status: "idle", duration_ms: 0, summary: "Scores issue severity, safety/CUSUM risk, and maps useful remediation steps." },
+    { agent: "Agent 3: Manager Dispatch & Ticket Router", status: "idle", duration_ms: 0, summary: "Routes tenant-scoped alerts to specified store managers and logs HO tickets." },
+    { agent: "Agent 4: Analytics & RAG Intelligence", status: "idle", duration_ms: 0, summary: "Updates multi-sector heatmaps and refreshes the Hybrid RAG knowledge base." }
+  ];
+  const rows = traces && traces.length ? traces : defaultStages;
+  grid.replaceChildren(
+    ...rows.map((st) =>
+      el(
+        "div",
+        { class: "agent-stage-card" + (st.status === "awaiting_credentials" ? " awaiting" : "") },
+        el("div", { class: "agent-stage-title" }, st.agent),
+        el("div", { class: "agent-stage-summary" }, st.summary),
+        el(
+          "div",
+          { class: "agent-stage-meta" },
+          el("span", { class: "badge " + (st.status === "completed" ? "badge-verified" : st.status === "awaiting_credentials" ? "badge-high" : "badge-owner") }, st.status.toUpperCase()),
+          el("span", {}, st.duration_ms ? st.duration_ms + " ms" : "Ready")
+        )
+      )
+    )
+  );
+}
+
+function renderAgentResults(run) {
+  const out = $("agents-output-area");
+  if (!out) return;
+  if (!run) {
+    out.replaceChildren(el("div", { class: "card" }, el("p", { class: "sub-meta" }, "Click 'Run 4-Agent Pipeline' to execute Intake -> Risk Prediction -> Store Manager Dispatch -> Analytics & RAG Sync.")));
+    return;
+  }
+  const preds = run.predictions || [];
+  const disp = (run.dispatch && run.dispatch.dispatches) || [];
+  const analytics = run.analytics || {};
+
+  const predTable = el(
+    "div",
+    { class: "card ho-mb-14" },
+    el("div", { class: "card-header-row" },
+      el("h3", { class: "card-title" }, "Agent 2: Predicted Business Risks & Useful Fixes (" + preds.length + ")"),
+      el("span", { class: "sub-meta" }, "Run ID: " + run.run_id + " | RAG Docs: " + (analytics.rag_docs_indexed || 0))
+    ),
+    el("div", { class: "ho-table-wrap" },
+      el("table", { class: "ho-table" },
+        el("thead", {}, el("tr", {},
+          el("th", {}, "Risk Score"),
+          el("th", {}, "Store"),
+          el("th", {}, "Sector"),
+          el("th", {}, "Predicted Issue"),
+          el("th", {}, "Useful Action to Solve"),
+          el("th", {}, "SLA Window")
+        )),
+        el("tbody", {}, ...preds.slice(0, 12).map((p) =>
+          el("tr", {},
+            el("td", {}, el("span", { class: "badge " + (p.risk_score >= 70 ? "badge-critical" : "badge-high") }, p.risk_tier + " " + p.risk_score + "/100")),
+            el("td", {}, p.store_name + " (" + p.region + ")"),
+            el("td", {}, p.sector),
+            el("td", {}, p.title),
+            el("td", {}, p.useful_action),
+            el("td", {}, p.sla_window)
+          )
+        ))
+      )
+    )
+  );
+
+  const dispTable = el(
+    "div",
+    { class: "card" },
+    el("div", { class: "card-header-row" },
+      el("h3", { class: "card-title" }, "Agent 3: Store Manager Dispatch Ledger (" + disp.length + " stores)"),
+      el("span", { class: "badge badge-verified" }, "Remark Isolation: Store-Scoped")
+    ),
+    el("div", { class: "ho-table-wrap" },
+      el("table", { class: "ho-table" },
+        el("thead", {}, el("tr", {},
+          el("th", {}, "Store"),
+          el("th", {}, "Specified Manager"),
+          el("th", {}, "Recipient"),
+          el("th", {}, "Alerts"),
+          el("th", {}, "Channel / Status")
+        )),
+        el("tbody", {}, ...disp.slice(0, 15).map((d) =>
+          el("tr", {},
+            el("td", {}, d.store_name + " (" + d.region + ")"),
+            el("td", {}, d.manager_name),
+            el("td", {}, d.manager_email),
+            el("td", {}, String(d.alert_count) + " (Max Risk " + d.top_risk_score + ")"),
+            el("td", {}, el("span", { class: "badge " + (d.delivery_status === "dispatched" ? "badge-verified" : "badge-owner") }, d.delivery_channel + ": " + d.delivery_status))
+          )
+        ))
+      )
+    )
+  );
+
+  out.replaceChildren(predTable, dispTable);
+}
+
+async function loadManagerDirectory() {
+  const wrap = $("ag-mgr-table-wrap");
+  if (!wrap) return;
+  const res = await api("/api/agents/managers", { headers: agentHeaders() });
+  const list = res.managers || [];
+  if ($("ag-mgr-count")) $("ag-mgr-count").textContent = list.length + " store manager endpoints configured";
+  wrap.replaceChildren(
+    el("table", { class: "ho-table" },
+      el("thead", {}, el("tr", {},
+        el("th", {}, "Store ID"),
+        el("th", {}, "Store Name"),
+        el("th", {}, "Region"),
+        el("th", {}, "Assigned Manager"),
+        el("th", {}, "Notification Email")
+      )),
+      el("tbody", {}, ...list.slice(0, 15).map((m) =>
+        el("tr", {},
+          el("td", {}, m.store_id),
+          el("td", {}, m.store_name),
+          el("td", {}, m.region),
+          el("td", {}, m.manager_name),
+          el("td", {}, m.manager_email)
+        )
+      ))
+    )
+  );
+}
+
+function updateSchedulerBtn(sched) {
+  AGENTS_SCHEDULER_ACTIVE = Boolean(sched && sched.enabled);
+  const btn = $("ag-sched-btn");
+  if (btn) {
+    btn.textContent = AGENTS_SCHEDULER_ACTIVE ? "Stop Auto-Schedule (" + sched.interval_minutes + "m)" : "Start Auto-Schedule";
+    btn.className = "btn btn-sm " + (AGENTS_SCHEDULER_ACTIVE ? "btn-primary" : "btn-outline");
+  }
+}
+
+async function showAgents() {
+  initAgents();
+  populateAgentSelectors();
+  const data = await api("/api/agents/status", { headers: agentHeaders() });
+  renderVaultSection(data.keys, data.credentials);
+  renderAgentStages(data.last_run ? data.last_run.traces : null);
+  renderAgentResults(data.last_run);
+  updateSchedulerBtn(data.scheduler);
+  await loadManagerDirectory();
+}
+
+function initAgents() {
+  if (AGENTS_INITIALIZED) return;
+  AGENTS_INITIALIZED = true;
+
+  const saveGemini = $("vault-save-gemini");
+  if (saveGemini) {
+    saveGemini.addEventListener("click", async () => {
+      const val = ($("vault-gemini-key") ? $("vault-gemini-key").value : "").trim();
+      if (val) {
+        sessionStorage.setItem("gemini_api_key", val);
+        localStorage.setItem("gemini_api_key", val);
+      } else {
+        sessionStorage.removeItem("gemini_api_key");
+        localStorage.removeItem("gemini_api_key");
+      }
+      const res = await api("/api/saas/vault/verify", {
+        method: "POST",
+        headers: agentHeaders(),
+        body: JSON.stringify({ gemini_api_key: val })
+      });
+      renderVaultSection(res.keys, res.credentials);
+      if (res.verified && res.verified.gemini) {
+        alert("Gemini Key Status: " + res.verified.gemini.message);
+      }
+    });
+  }
+
+  const saveHook = $("vault-save-webhook");
+  if (saveHook) {
+    saveHook.addEventListener("click", async () => {
+      const val = ($("vault-webhook-url") ? $("vault-webhook-url").value : "").trim();
+      if (val) sessionStorage.setItem("r5_webhook_url", val);
+      else sessionStorage.removeItem("r5_webhook_url");
+      const res = await api("/api/saas/vault/verify", {
+        method: "POST",
+        headers: agentHeaders(),
+        body: JSON.stringify({ webhook_url: val })
+      });
+      renderVaultSection(res.keys, res.credentials);
+      if (res.verified && res.verified.webhook) {
+        alert("Webhook Status: " + res.verified.webhook.message);
+      }
+    });
+  }
+
+  const runBtn = $("ag-run-btn");
+  if (runBtn) {
+    runBtn.addEventListener("click", async () => {
+      runBtn.disabled = true;
+      runBtn.textContent = "Running 4 Agents...";
+      try {
+        const res = await api("/api/agents/run", {
+          method: "POST",
+          headers: agentHeaders(),
+          body: JSON.stringify({
+            region: $("ag-region") ? $("ag-region").value : "",
+            store_id: $("ag-store") ? $("ag-store").value : "",
+            sector: $("ag-sector") ? $("ag-sector").value : "",
+            week: $("ag-week") ? $("ag-week").value : "",
+            auto_dispatch: $("ag-auto-dispatch") ? $("ag-auto-dispatch").checked : false
+          })
+        });
+        const promptBox = $("agents-key-prompt");
+        if (promptBox) {
+          if (res.prompt_for_keys && res.prompt_for_keys.length > 0) {
+            promptBox.hidden = false;
+            promptBox.textContent = "Action Required - Input API Keys for Live External Dispatch: " + res.prompt_for_keys.join(", ") + ". Tickets were safely created in Head Office Queue; enter Webhook/SMTP credentials above to enable live sending.";
+          } else {
+            promptBox.hidden = true;
+          }
+        }
+        renderAgentStages(res.run ? res.run.traces : null);
+        renderAgentResults(res.run);
+        refreshRagStats().catch(showErr);
+      } finally {
+        runBtn.disabled = false;
+        runBtn.textContent = "Run 4-Agent Pipeline";
+      }
+    });
+  }
+
+  const schedBtn = $("ag-sched-btn");
+  if (schedBtn) {
+    schedBtn.addEventListener("click", async () => {
+      const interval = parseInt($("ag-sched-interval") ? $("ag-sched-interval").value : "60", 10);
+      const res = await api("/api/agents/schedule", {
+        method: "POST",
+        headers: agentHeaders(),
+        body: JSON.stringify({
+          enabled: !AGENTS_SCHEDULER_ACTIVE,
+          interval_minutes: interval,
+          auto_dispatch: $("ag-auto-dispatch") ? $("ag-auto-dispatch").checked : false,
+          region: $("ag-region") ? $("ag-region").value : "",
+          store_id: $("ag-store") ? $("ag-store").value : "",
+          sector: $("ag-sector") ? $("ag-sector").value : ""
+        })
+      });
+      updateSchedulerBtn(res.scheduler);
+    });
+  }
+
+  const mgrSave = $("ag-mgr-save");
+  if (mgrSave) {
+    mgrSave.addEventListener("click", async () => {
+      const sid = $("ag-mgr-store") ? $("ag-mgr-store").value : "";
+      const name = ($("ag-mgr-name") ? $("ag-mgr-name").value : "").trim();
+      const email = ($("ag-mgr-email") ? $("ag-mgr-email").value : "").trim();
+      if (!sid) return;
+      await api("/api/agents/managers", {
+        method: "POST",
+        headers: agentHeaders(),
+        body: JSON.stringify({ store_id: sid, manager_name: name, manager_email: email })
+      });
+      await loadManagerDirectory();
+    });
+  }
 }
 
 function showErr(e) {

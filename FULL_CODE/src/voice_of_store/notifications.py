@@ -13,8 +13,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.message import EmailMessage
 from pathlib import Path
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 _EMAIL = re.compile(r"^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$")
+_WEBHOOK = re.compile(r"^https://[^\s]+$")
 _WEEK = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -192,3 +196,95 @@ class AlertDelivery:
                 raise AlertDeliveryError("Alert delivery failed; review the audit before retrying") from exc
             self._record(batch_id, week, "sent", approved_by)
         return {"week": week, "batch_id": batch_id, "sent": True, "recipient_count": len(self.settings.recipients)}
+
+
+def saas_credential_status(
+    gemini_key: str = "",
+    webhook_url: str = "",
+    smtp_settings: SMTPSettings | None = None,
+) -> dict[str, Any]:
+    """Summarize SaaS credential readiness without returning any raw secrets."""
+    smtp = smtp_settings or SMTPSettings.from_env()
+    has_gemini = bool((gemini_key or os.environ.get("GEMINI_API_KEY", "")).strip())
+    has_webhook = bool(_WEBHOOK.match((webhook_url or os.environ.get("R5_WEBHOOK_URL", "")).strip()))
+    has_supabase = bool(
+        os.environ.get("SUPABASE_URL") and (os.environ.get("SUPABASE_KEY") or os.environ.get("SUPABASE_ANON_KEY"))
+    )
+    has_api_key = bool(os.environ.get("R5_API_KEY"))
+    missing = []
+    if not has_gemini:
+        missing.append("GEMINI_API_KEY")
+    if not smtp.enabled and not has_webhook:
+        missing.append("R5_SMTP_HOST / R5_WEBHOOK_URL")
+    return {
+        "gemini_configured": has_gemini,
+        "smtp_configured": smtp.enabled,
+        "webhook_configured": has_webhook,
+        "supabase_configured": has_supabase,
+        "api_key_configured": has_api_key,
+        "dispatch_ready": smtp.enabled or has_webhook,
+        "missing_prompts": missing,
+    }
+
+
+def _send_webhook_packet(hook: str, recipient_email: str, store_name: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+    payload = {
+        "store": store_name,
+        "recipient": recipient_email,
+        "risk_count": len(items),
+        "items": items[:8],
+        "remark_protection": "PII_REDACTED_NO_RAW_QUOTES",
+    }
+    req = Request(  # noqa: S310
+        hook,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urlopen(req, timeout=10) as resp:  # noqa: S310
+            return {"channel": "webhook", "status": "dispatched", "http_status": int(resp.status)}
+    except (HTTPError, URLError, TimeoutError, OSError) as exc:
+        raise AlertDeliveryError("Webhook dispatch failed; packet saved to local audit queue") from exc
+
+
+def _send_smtp_packet(
+    smtp: SMTPSettings,
+    recipient_email: str,
+    store_name: str,
+    items: list[dict[str, Any]],
+) -> dict[str, Any]:
+    msg = EmailMessage()
+    msg["From"] = smtp.sender
+    msg["To"] = recipient_email
+    msg["Subject"] = f"[Voice of Store SaaS] {len(items)} Prioritized Risk Alert(s) - {store_name}"
+    lines = [f"Store Manager Action Alert: {store_name}", "Raw remarks redacted for SaaS compliance.", ""]
+    for it in items[:8]:
+        lines.append(f"- {it.get('title')} | Risk {it.get('risk_score')}/100 | Action: {it.get('useful_action')}")
+    msg.set_content("\n".join(lines))
+    try:
+        with smtplib.SMTP(smtp.host, smtp.port, timeout=15) as client:
+            client.starttls(context=ssl.create_default_context())
+            if smtp.username:
+                client.login(smtp.username, smtp.password)
+            client.send_message(msg, from_addr=smtp.sender, to_addrs=[recipient_email])
+        return {"channel": "smtp", "status": "dispatched"}
+    except Exception as exc:
+        raise AlertDeliveryError("SMTP dispatch failed; packet saved to local audit queue") from exc
+
+
+def dispatch_manager_packet(
+    recipient_email: str,
+    store_name: str,
+    items: list[dict[str, Any]],
+    webhook_url: str = "",
+    smtp_settings: SMTPSettings | None = None,
+) -> dict[str, Any]:
+    """Dispatch sanitized risk packet to a specific store manager via Webhook or SMTP."""
+    hook = (webhook_url or os.environ.get("R5_WEBHOOK_URL", "")).strip()
+    if hook and _WEBHOOK.match(hook):
+        return _send_webhook_packet(hook, recipient_email, store_name, items)
+    smtp = smtp_settings or SMTPSettings.from_env()
+    if smtp.enabled and _EMAIL.fullmatch(recipient_email or ""):
+        return _send_smtp_packet(smtp, recipient_email, store_name, items)
+    return {"channel": "internal_queue", "status": "awaiting_credentials"}

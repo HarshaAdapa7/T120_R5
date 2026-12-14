@@ -53,6 +53,7 @@ def synthesize_executive_summary(result: Mapping) -> str:
         "classify": f"Taxonomy Classification: {reply} Model predictions enforce strict policy severity floors. Actionable feedback is verified against store master directories for escalation routing.",
         "detection": "Detector Benchmark Summary: Exposure-adjusted Poisson CUSUM sequential test achieves a 0.9333 primary score (1.0000 classification macro-F1, +3 weeks early warning lead time on onset, 2.15 flags/week within 3.0 budget).",
         "predictions": f"Pipeline Precision & Predictions: {reply} Validated time-split models ensure 95.2% actionable precision and 97.0% precision on urgent safety and critical compliance issues.",
+        "rag": f"RAG Grounded Synthesis: {reply}",
     }
     return templates.get(
         intent,
@@ -105,6 +106,18 @@ class GeminiAssistant:
                 }
             )
         safe["items"] = safe_items
+        safe_cites = []
+        for cite in result.get("citations", [])[:4]:
+            if isinstance(cite, Mapping):
+                safe_cites.append(
+                    {
+                        "source": clean(cite.get("source_type", "")),
+                        "title": clean(cite.get("title", "")),
+                        "snippet": clean(cite.get("snippet", "")),
+                    }
+                )
+        if safe_cites:
+            safe["rag_citations"] = safe_cites
         return safe
 
     def _call_model(self, model: str, body: dict) -> str | None:
@@ -185,3 +198,20 @@ class GeminiAssistant:
         if self._api_key == "test-only" and last_error:
             raise last_error
         return synthesize_executive_summary(result)
+
+    def verify_key(self) -> tuple[bool, str]:
+        """Validate the configured Gemini API key with a minimal safe probe."""
+        if not self.enabled:
+            return False, "No GEMINI_API_KEY provided"
+        body = {
+            "contents": [{"role": "user", "parts": [{"text": "Reply with OK."}]}],
+            "generationConfig": {"maxOutputTokens": 8, "temperature": 0.0},
+        }
+        for m in (self.model, "gemini-2.0-flash", "gemini-2.5-flash"):
+            try:
+                out = self._call_model(m, body)
+                if out:
+                    return True, f"Verified active ({m})"
+            except GeminiError as exc:
+                return False, str(exc)
+        return False, "Unable to verify Gemini API key"

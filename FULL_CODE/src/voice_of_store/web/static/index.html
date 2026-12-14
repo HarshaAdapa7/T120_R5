@@ -75,6 +75,13 @@
         </svg>
         <span>Head Office Control</span>
       </button>
+      <button role="tab" id="tab-agents" aria-controls="view-agents" tabindex="-1" data-view="agents" aria-selected="false">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="3"></circle>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+        </svg>
+        <span>Agent Automation</span>
+      </button>
 
       <span class="nav-section-label">Investigation</span>
       <button role="tab" id="tab-ask" aria-controls="view-ask" tabindex="-1" data-view="ask" aria-selected="false">
@@ -331,10 +338,97 @@
         <div id="ho-content" class="ho-content-container" aria-live="polite"></div>
       </section>
 
+      <!-- MULTI-AGENT SAAS AUTOMATION CENTER -->
+      <section role="tabpanel" aria-labelledby="tab-agents" id="view-agents" hidden>
+        <div class="banner banner-info ho-mb-14" id="agents-tenant-banner">
+          <b>SaaS Remark Protection Active:</b> Store business remarks are PII-redacted and isolated per store tenant before analysis, dispatch, or RAG indexing.
+        </div>
+
+        <div class="card ho-mb-14" id="agents-vault-card">
+          <div class="card-header-row">
+            <h2 class="card-title">SaaS API Keys &amp; Startup Deployment Vault</h2>
+            <span class="badge badge-info" id="vault-readiness-pill">Checking credentials...</span>
+          </div>
+          <p class="sub-meta">Provide session API keys below whenever external LLM synthesis or live store-manager alert delivery is needed. Keys stay in browser session/memory only.</p>
+          <div class="vault-inputs-row">
+            <div class="vault-input-group">
+              <label class="control-label" for="vault-gemini-key">Gemini AI Key</label>
+              <input type="password" id="vault-gemini-key" class="ho-input" placeholder="AIzaSy... (for RAG LLM + Extraction)">
+              <button type="button" class="btn btn-outline btn-sm" id="vault-save-gemini">Save &amp; Verify</button>
+            </div>
+            <div class="vault-input-group">
+              <label class="control-label" for="vault-webhook-url">Manager Webhook URL</label>
+              <input type="password" id="vault-webhook-url" class="ho-input" placeholder="https://... (Slack/Teams/Alert Hook)">
+              <button type="button" class="btn btn-outline btn-sm" id="vault-save-webhook">Save Hook</button>
+            </div>
+          </div>
+          <div id="agents-vault-grid" class="vault-grid"></div>
+        </div>
+
+        <div class="controls-bar ho-filters-bar">
+          <div class="controls-group">
+            <div class="control-item">
+              <span class="control-label">Region</span>
+              <select id="ag-region" aria-label="Agent scope region"><option value="">All Regions</option></select>
+            </div>
+            <div class="control-item">
+              <span class="control-label">Store</span>
+              <select id="ag-store" aria-label="Agent scope store"><option value="">All Stores</option></select>
+            </div>
+            <div class="control-item">
+              <span class="control-label">Sector</span>
+              <select id="ag-sector" aria-label="Agent scope sector">
+                <option value="">All Sectors</option>
+                <option value="Store Ops">Store Ops</option>
+                <option value="Merchandising">Merchandising</option>
+                <option value="Supply Chain">Supply Chain</option>
+                <option value="HR">HR</option>
+                <option value="Digital">Digital</option>
+              </select>
+            </div>
+            <div class="control-item">
+              <span class="control-label">Week</span>
+              <select id="ag-week" aria-label="Agent scope week"></select>
+            </div>
+            <label class="control-item ag-check-label" for="ag-auto-dispatch">
+              <input type="checkbox" id="ag-auto-dispatch">
+              <span>Live Dispatch</span>
+            </label>
+            <button type="button" class="btn btn-primary btn-sm" id="ag-run-btn">Run 4-Agent Pipeline</button>
+            <select id="ag-sched-interval" aria-label="Schedule interval">
+              <option value="15">Every 15 min</option>
+              <option value="30">Every 30 min</option>
+              <option value="60" selected>Every 1 hr</option>
+              <option value="360">Every 6 hr</option>
+            </select>
+            <button type="button" class="btn btn-outline btn-sm" id="ag-sched-btn">Start Auto-Schedule</button>
+          </div>
+        </div>
+
+        <div id="agents-key-prompt" class="banner banner-warning ho-mb-14" hidden></div>
+        <div id="agents-stage-grid" class="agents-stage-grid"></div>
+        <div id="agents-output-area" class="ho-mt-16" aria-live="polite"></div>
+
+        <div class="card ho-mt-16" id="agents-manager-card">
+          <div class="card-header-row">
+            <h3 class="card-title">Store Manager Routing Directory</h3>
+            <span class="sub-meta" id="ag-mgr-count">Tenant-isolated alert recipients</span>
+          </div>
+          <div class="vault-inputs-row">
+            <select id="ag-mgr-store" aria-label="Select store for manager edit"></select>
+            <input type="text" id="ag-mgr-name" class="ho-input" placeholder="Manager Name">
+            <input type="text" id="ag-mgr-email" class="ho-input" placeholder="Manager Email (e.g. mgr@store.com)">
+            <button type="button" class="btn btn-primary btn-sm" id="ag-mgr-save">Assign Manager</button>
+          </div>
+          <div id="ag-mgr-table-wrap" class="ho-table-wrap ho-mt-10"></div>
+        </div>
+      </section>
+
       <section role="tabpanel" aria-labelledby="tab-ask" id="view-ask" hidden>
         <div class="card">
-          <h2 class="card-title">Store Operations Assistant</h2>
-          <p class="sub-meta">Ask about stores, regions, emerging issues, owners, or escalation policy. Local answers are deterministic; optional Gemini summaries use only the redacted local result, never your question or raw feedback.</p>
+          <h2 class="card-title">Store Operations RAG Assistant</h2>
+          <p class="sub-meta">Hybrid RAG over store performance, briefs, CUSUM flags, tracked HO tickets, and policies with strict tenant remark isolation. Optional Gemini summaries use only redacted retrieved chunks.</p>
+          <div class="rag-status-bar" id="rag-status-bar">Hybrid RAG Active - Tenant-Scoped Business Remark Protection</div>
           <div class="chips-container" id="chips"></div>
           <div class="chat-container" id="chat" role="log" aria-live="polite" aria-label="Investigation Conversation"></div>
           <form class="chat-form" id="askform">
